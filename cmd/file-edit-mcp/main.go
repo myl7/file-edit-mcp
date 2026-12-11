@@ -6,9 +6,8 @@
 // client connection) and streamable HTTP (a resident, STATELESS server
 // whose MCP endpoints are /{token}/mcp — token-path authentication via the
 // FILE_EDIT_MCP_TOKENS list or the single FILE_EDIT_MCP_TOKEN; each token
-// gets its own route and its own tools.Conn, so the token IS the session
-// identity: read-before-write markers are per token while every request
-// still runs through a fresh per-request *mcp.Server). stdout carries
+// gets its own route and its own tools.Conn, while every request still runs
+// through a fresh per-request *mcp.Server). stdout carries
 // only MCP protocol frames (handled by the SDK); all logging goes to
 // stderr (§7).
 package main
@@ -47,11 +46,10 @@ const serverName = "file-edit-mcp"
 // to a non-empty value (both set = list wins, the documented precedence).
 const tokenEnv = "FILE_EDIT_MCP_TOKEN"
 
-// tokensEnv holds the HTTP transport multi-token list (token-as-session
-// isolation, §0): comma-separated tokens, each becoming its own /{token}/mcp
-// route over its own tools.Conn — one URL per client, and different clients
-// get different read-before-write marker sets. Unset or empty falls back to
-// the single-token tokenEnv form. Each entry must pass tokenRE; empty
+// tokensEnv holds the HTTP transport multi-token list (§0): comma-separated
+// tokens, each becoming its own /{token}/mcp route over its own tools.Conn
+// — one URL per client. Unset or empty falls back to the single-token
+// tokenEnv form. Each entry must pass tokenRE; empty
 // entries and duplicates are startup errors (duplicates are NOT silently
 // deduped — a typo'd copy-paste must be loud, not a silently missing
 // endpoint).
@@ -124,7 +122,7 @@ func run(args []string) error {
 	// Assembly (§1): pathguard canonicalizes/validates the --allow roots at
 	// startup (a missing directory is a boot error); the tools.Shared state
 	// (Guard + Root pool + Retrier) is process-wide, and the tools.Conn
-	// (read markers and per-path locks) built over it is one per transport:
+	// (per-path locks) built over it is one per transport:
 	// exactly one for stdio's single connection, exactly one per token for
 	// the stateless HTTP transport (the token is the session identity — see
 	// the tools.Conn doc).
@@ -248,20 +246,12 @@ func runHTTP(ctx context.Context, shared *tools.Shared, logger *slog.Logger, add
 // fresh one). Each callback builds a fresh *mcp.Server (Instructions come from the shared
 // resolution below, so discover and initialize always agree) and registers
 // the token's tools.Conn, built outside the callback and bound into the
-// closure, on it. The token IS the session identity (§0): one Conn per
-// token restores the cross-client isolation statelessness removed — a file
-// read under token A does not authorize a write under token B (the
-// never-read EStaleRead variant is per token), while the stale variant
-// still compares against the file's CURRENT state, so ANY writer — another
-// token or an out-of-band disk change — stales every other token's marker
-// for that path (the atomic temp+rename write makes cross-token same-file
-// races safe: the loser's pre-write re-stat sees the moved size/mtime and
-// gets EStaleRead, never a silent overwrite). Within one token the markers
-// persist across stateless requests (a per-callback Conn would reset them
-// and gate-reject every write until a re-read) and reset on process
-// restart. Register is pure wiring (no Conn state, idempotent per server),
-// and the Conn's marker/lock maps are mutex-guarded, so overlapping
-// requests sharing it are safe.
+// closure, on it. No read state is tracked, so no tool ever requires a
+// prior read under any token; cross-token same-file races stay safe
+// because writes are atomic temp+rename and an edit whose file changed
+// mid-flight gets EFileChanged, never a lost update. Register is pure
+// wiring (no Conn state, idempotent per server), and the Conn's lock table
+// is mutex-guarded, so overlapping requests sharing it are safe.
 //
 // One SDK handler instance per token is deliberate, not one shared handler
 // mounted N times: a *mcp.StreamableHTTPHandler carries only its GetServer

@@ -222,12 +222,6 @@ func (s *Conn) uploadItem(batchCtx context.Context, index int, item UploadItem, 
 		s.cleanupTemp(resolved, dl.tmpRel)
 		return fail(mapPublishErr(itemCtx, err))
 	}
-	if status == "created" {
-		// §5.9 freshness: a created file is unknown content to this token
-		// (and the hash grants no write knowledge) — drop any stale marker
-		// so a later text edit must read first.
-		s.Sess.Forget(resolved)
-	}
 	res := UploadItemResult{
 		Index:       index,
 		FilePath:    resolved,

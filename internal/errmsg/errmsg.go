@@ -31,7 +31,7 @@ var (
 	ErrAmbiguous     = errors.New("EAmbiguous")
 	ErrNoop          = errors.New("ENoop")
 	ErrEmptyOld      = errors.New("EEmptyOld")
-	ErrStaleRead     = errors.New("EStaleRead")
+	ErrFileChanged   = errors.New("EFileChanged")
 	ErrBackend       = errors.New("EBackend")
 	ErrEditIndex     = errors.New("EEditIndex")
 	// mkdir / upload rows (§5.8/§5.9).
@@ -166,26 +166,14 @@ func EEmptyOld() error {
 	return &Error{sentinel: ErrEmptyOld, msg: "old_string is empty; it would match everywhere. Provide the exact text to replace."}
 }
 
-// EStaleRead is the stale variant of the write gate: it rejects modifying a
-// file that changed since the caller's last read (§5.2 write, §5.3/§5.4
-// edit/multi_edit). The gate's never-read variant is EStaleReadNeverRead;
-// both share the ErrStaleRead sentinel, so control flow (retry policy, MCP
-// error mapping) never distinguishes them — the model's remedy is identical
-// in both cases: read, then write.
-func EStaleRead(path string) error {
-	return &Error{sentinel: ErrStaleRead, msg: fmt.Sprintf(
-		"file changed since last read; read it again before editing: %s", path)}
-}
-
-// EStaleReadNeverRead is the never-read variant of the write gate: no
-// session marker exists, so any current state counts as
-// changed-since-last-known (§5.2 write, §5.3/§5.4 edit/multi_edit). It
-// reports the same ErrStaleRead sentinel as EStaleRead —
-// errors.Is(err, ErrStaleRead) is true for both variants — because the
-// remedy is the same: read the file, then modify it.
-func EStaleReadNeverRead(path string) error {
-	return &Error{sentinel: ErrStaleRead, msg: fmt.Sprintf(
-		"file has not been read in this session; read it before writing: %s", path)}
+// EFileChanged reports that the target file changed between the moment an
+// edit/multi_edit read its current bytes and the moment the result was
+// about to be renamed into place (§5.3/§5.4 pre-write re-check). Nothing was
+// written; the remedy is simply to retry the edit, which re-reads the file
+// itself — the caller never needs a read of its own first.
+func EFileChanged(path string) error {
+	return &Error{sentinel: ErrFileChanged, msg: fmt.Sprintf(
+		"file changed while being edited; nothing was written, retry the edit: %s", path)}
 }
 
 // EBackend reports a CIFS soft-mount backend failure (§8). cause is the
@@ -298,8 +286,7 @@ func EExistsConflict(path string) error {
 }
 
 // ETargetChanged reports an existing target whose size/mtime moved while it
-// was being byte-compared (§5.9). Unlike EStaleRead there is no read to
-// redo — the remedy is to retry the upload.
+// was being byte-compared (§5.9); the remedy is to retry the upload.
 func ETargetChanged(path string) error {
 	return &Error{sentinel: ErrTargetChanged, msg: fmt.Sprintf(
 		"target changed while being compared; retry the upload: %s", path)}

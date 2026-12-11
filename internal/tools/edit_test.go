@@ -21,12 +21,11 @@ type editAckJSON struct {
 	Warning string `json:"warning"`
 }
 
-func TestEditBasicAndMarkerRefresh(t *testing.T) {
+func TestEditBasicAndRepeat(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "edit.txt")
 	writeDisk(t, path, "alpha\nbeta\n", 0o644)
 
-	readTool(t, cs, path, nil)
 	wantOK(t, cs, "edit", map[string]any{
 		"file_path": path, "old_string": "beta", "new_string": "gamma",
 	})
@@ -37,7 +36,7 @@ func TestEditBasicAndMarkerRefresh(t *testing.T) {
 		t.Errorf("temp residue after edit: %v", residue)
 	}
 
-	// The write refreshes the marker: a second edit needs no re-read.
+	// A second edit right away: no read is ever required.
 	wantOK(t, cs, "edit", map[string]any{
 		"file_path": path, "old_string": "gamma", "new_string": "delta",
 	})
@@ -53,7 +52,6 @@ func TestEditNotExistDistinctFromNoMatch(t *testing.T) {
 	missing := filepath.Join(dir, "missing.txt")
 	present := filepath.Join(dir, "present.txt")
 	writeDisk(t, present, "content\n", 0o644)
-	readTool(t, cs, present, nil)
 
 	missingMsg := wantErr(t, cs, "edit", map[string]any{
 		"file_path": missing, "old_string": "x", "new_string": "y",
@@ -73,60 +71,61 @@ func TestEditNotExistDistinctFromNoMatch(t *testing.T) {
 	}
 }
 
-func TestEditUnread(t *testing.T) {
+// TestEditWithoutRead: edit needs no prior read — not of this file ever,
+// and not after the file changed on disk out of band. The edit always runs
+// against the file's current bytes.
+func TestEditWithoutRead(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "unread.txt")
 	writeDisk(t, path, "data\n", 0o644)
 
-	// The never-read EStaleRead variant (the same rejection write reports).
-	wantErr(t, cs, "edit", map[string]any{
+	wantOK(t, cs, "edit", map[string]any{
 		"file_path": path, "old_string": "data", "new_string": "x",
-	}, "file has not been read in this session", path)
+	})
+	if got := diskFile(t, path); got != "x\n" {
+		t.Errorf("disk = %q, want %q", got, "x\n")
+	}
 }
 
-func TestEditStaleRead(t *testing.T) {
+func TestEditAfterOutOfBandChange(t *testing.T) {
 	cs, _, dir := startTestServer(t)
-	path := filepath.Join(dir, "stale.txt")
+	path := filepath.Join(dir, "changed.txt")
 	writeDisk(t, path, "short\n", 0o644)
 
 	readTool(t, cs, path, nil)
 
-	// §9 matrix row 8: the file changes after the read (different size, and
-	// an explicit mtime bump so coarse-grained clocks cannot mask it).
+	// The file changes after the read (different size, and an explicit
+	// mtime bump so coarse-grained clocks cannot mask it). The edit still
+	// applies, against the new content.
 	writeDisk(t, path, "much longer now\n", 0o644)
 	if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
-	wantErr(t, cs, "edit", map[string]any{
-		"file_path": path, "old_string": "short", "new_string": "x",
-	}, "file changed since last read", path)
+	wantOK(t, cs, "edit", map[string]any{
+		"file_path": path, "old_string": "longer", "new_string": "shorter",
+	})
+	if got := diskFile(t, path); got != "much shorter now\n" {
+		t.Errorf("disk = %q, want %q", got, "much shorter now\n")
+	}
 }
 
-// TestEditMidFlightChangeStale: the pre-write stat guard (§5.3) — a change
-// landing between the handler's read and its write is rejected, not
-// silently overwritten. The apply callback runs exactly in that window, so
+// TestEditMidFlightChange: the pre-write stat guard (§5.3) — a change
+// landing between the handler's own read and its write is rejected with
+// EFileChanged, not silently overwritten (a lost update). The apply callback runs exactly in that window, so
 // driving editFlow directly lets the test change the file mid-flight.
-func TestEditMidFlightChangeStale(t *testing.T) {
+func TestEditMidFlightChange(t *testing.T) {
 	_, s, dir := startTestServer(t)
 	path := filepath.Join(dir, "midflight.txt")
 	writeDisk(t, path, "v1\n", 0o644)
-
-	// Seed the marker without the MCP client: a direct read via the handler
-	// internals is overkill; MarkRead mirrors what Read does.
-	if info, err := os.Stat(path); err != nil {
-		t.Fatal(err)
-	} else {
-		s.Sess.MarkRead(path, info.Size(), info.ModTime())
-	}
 
 	err := s.editFlow(path, func(content []byte) ([]byte, error) {
 		// Concurrent external writer lands mid-edit.
 		writeDisk(t, path, "external rewrite\n", 0o644)
 		return append(content, 'X'), nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "file changed since last read") {
-		t.Fatalf("editFlow err = %v, want EStaleRead", err)
+	if err == nil || !strings.Contains(err.Error(), "file changed while being edited") {
+		t.Fatalf("editFlow err = %v, want EFileChanged", err)
 	}
 	if got := diskFile(t, path); got != "external rewrite\n" {
 		t.Errorf("disk = %q, want the external writer's content", got)
@@ -239,12 +238,15 @@ func TestMultiEditUnreadAndEmpty(t *testing.T) {
 	path := filepath.Join(dir, "mu.txt")
 	writeDisk(t, path, "x\n", 0o644)
 
-	wantErr(t, cs, "multi_edit", map[string]any{
+	// No prior read needed.
+	wantOK(t, cs, "multi_edit", map[string]any{
 		"file_path": path,
 		"edits":     []map[string]any{{"old_string": "x", "new_string": "y"}},
-	}, "has not been read in this session")
+	})
+	if got := diskFile(t, path); got != "y\n" {
+		t.Errorf("disk = %q, want %q", got, "y\n")
+	}
 
-	readTool(t, cs, path, nil)
 	wantErr(t, cs, "multi_edit", map[string]any{
 		"file_path": path, "edits": []map[string]any{},
 	}, "at least one edit")
@@ -254,8 +256,7 @@ func TestMultiEditUnreadAndEmpty(t *testing.T) {
 
 // TestConcurrentEditsSameFile: two concurrent edits on one file are
 // serialized by the per-path session lock (§7): both succeed (each handler
-// re-reads under the lock and matches the refreshed marker) and both
-// replacements land. Run under -race.
+// reads the current bytes under the lock) and both replacements land. Run under -race.
 func TestConcurrentEditsSameFile(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "race.txt")

@@ -1,6 +1,7 @@
-// edit and multi_edit tool handlers (ARCHITECTURE §5.3/§5.4): read-first
-// and stale-read checks, the pure editengine application, a pre-write
-// mtime/size re-check, then the shared atomic write path.
+// edit and multi_edit tool handlers (ARCHITECTURE §5.3/§5.4): the pure
+// editengine application against the file's current bytes, a pre-write
+// mtime/size re-check, then the shared atomic write path. No prior read is
+// required.
 
 package tools
 
@@ -17,7 +18,6 @@ import (
 	"github.com/myl7/file-edit-mcp/internal/contentwarn"
 	"github.com/myl7/file-edit-mcp/internal/editengine"
 	"github.com/myl7/file-edit-mcp/internal/errmsg"
-	"github.com/myl7/file-edit-mcp/internal/session"
 )
 
 // editAck is the (informal) structured output of edit/multi_edit; §5
@@ -67,8 +67,8 @@ func (s *Conn) Edit(ctx context.Context, _ *mcp.CallToolRequest, in EditInput) (
 		return nil, nil, err
 	}
 	// §5.7: on the success path only (errors above keep their §6 catalog
-	// surface), scan the received new_string — old_string comes from the
-	// already-read file and is deliberately not scanned (§5.7). The edit
+	// surface), scan the received new_string — old_string must match bytes
+	// already in the file and is deliberately not scanned (§5.7). The edit
 	// itself is untouched either way.
 	warning := contentwarn.Render("new_string", contentwarn.Check(in.NewString))
 	if warning != "" {
@@ -134,19 +134,19 @@ func (s *Conn) MultiEdit(ctx context.Context, _ *mcp.CallToolRequest, in MultiEd
 }
 
 // editFlow is the shared §5.3/§5.4 sequence for one resolved path (the
-// caller holds the per-path session lock); write.go's Write runs the same
-// fence at steps 2 and 4 for existing targets:
+// caller holds the per-path locks):
 //
 //  1. stat + read the current bytes (ENOENT → ENotExist, directory →
 //     EIsDir);
-//  2. compare against the session marker — never read → the never-read
-//     EStaleRead variant, changed since read → the stale variant (one
-//     sentinel, one remedy: read, then write);
-//  3. apply the caller's pure edit function in memory (all-or-nothing);
-//  4. re-stat: if mtime/size moved since step 1, the file changed under us
-//     → EStaleRead, nothing written;
-//  5. atomic temp+rename write (§5.2 path), then refresh the marker — the
-//     new content is known.
+//  2. apply the caller's pure edit function in memory (all-or-nothing);
+//  3. re-stat: if mtime/size moved since step 1, a concurrent writer
+//     (another token or an out-of-band change, invisible to this call's
+//     locks) changed the file under us → EFileChanged, nothing written —
+//     the edit was computed against bytes that are no longer there;
+//  4. atomic temp+rename write (§5.2 path).
+//
+// There is no read-first gate: the edit always runs against the file's
+// current content, whether or not the caller ever read it.
 func (s *Conn) editFlow(resolved string, apply func(content []byte) ([]byte, error)) error {
 	type snap struct {
 		content []byte
@@ -176,13 +176,6 @@ func (s *Conn) editFlow(resolved string, apply func(content []byte) ([]byte, err
 		return mapFSErr(err, resolved)
 	}
 
-	switch s.Sess.Compare(resolved, cur.size, cur.mtime) {
-	case session.StatusUnknown:
-		return errmsg.EStaleReadNeverRead(resolved)
-	case session.StatusStale:
-		return errmsg.EStaleRead(resolved)
-	}
-
 	// In-memory all-or-nothing application (§5.3): only a fully applied
 	// result ever reaches the write below.
 	out, err := apply(cur.content)
@@ -190,21 +183,19 @@ func (s *Conn) editFlow(resolved string, apply func(content []byte) ([]byte, err
 		return err
 	}
 
-	// Pre-write re-check (§5.3): anything that changed the file since the
-	// state the marker matched makes this EStaleRead instead of a silent
-	// overwrite of a concurrent writer's work.
+	// Pre-write re-check (§5.3): anything that changed the file since step
+	// 1 makes this EFileChanged instead of a silent overwrite of a
+	// concurrent writer's work (a lost update).
 	size, mtime, mode, err := s.statFile(resolved)
 	if err != nil {
 		return mapFSErr(err, resolved)
 	}
 	if size != cur.size || !mtime.Equal(cur.mtime) {
-		return errmsg.EStaleRead(resolved)
+		return errmsg.EFileChanged(resolved)
 	}
 
 	if err := s.atomicWrite(resolved, out, mode); err != nil {
 		return mapFSErr(err, resolved)
 	}
-
-	s.markKnown(resolved, int64(len(out)))
 	return nil
 }

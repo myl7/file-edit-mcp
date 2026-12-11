@@ -1,7 +1,6 @@
-// write tool handler (ARCHITECTURE §5.2): the freshness gate shared with
-// edit (unified: never-read and stale both report EStaleRead), the O_EXCL
-// claim for new files, and the atomic temp-file + rename write path shared
-// with edit/multi_edit.
+// write tool handler (ARCHITECTURE §5.2): create-or-rewrite with no read
+// requirement, and the atomic temp-file + rename write path shared with
+// edit/multi_edit.
 
 package tools
 
@@ -20,7 +19,6 @@ import (
 
 	"github.com/myl7/file-edit-mcp/internal/contentwarn"
 	"github.com/myl7/file-edit-mcp/internal/errmsg"
-	"github.com/myl7/file-edit-mcp/internal/session"
 )
 
 // tempPrefix is the §5.2 same-directory temp-file prefix. The temp file
@@ -43,15 +41,11 @@ type writeAck struct {
 }
 
 // Write implements the write tool (§5.2): create-or-rewrite, never append.
-// Existing targets pass the SAME freshness gate as edit (unified in this
-// change): the session marker must exist AND still match the file's
-// size/mtime — never read is the never-read EStaleRead variant, read but
-// changed the stale variant — followed by the same pre-write re-stat
-// editFlow runs (both checks mirror edit.go). New targets are claimed with
-// O_EXCL (a lost race reports the never-read variant too: the file now
-// exists with no read behind it), and the content lands via the atomic
-// temp+rename path. The whole operation runs under the per-path session
-// lock (§7).
+// No prior read is required for an existing target: write replaces the
+// whole file, so its result does not depend on what was there before. An
+// existing target keeps its mode; a new one gets 0644. The content lands via
+// the atomic temp+rename path, so a reader never sees a half-written file.
+// The whole operation runs under the per-path locks (§7).
 func (s *Conn) Write(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput) (*mcp.CallToolResult, any, error) {
 	resolved, err := s.Guard.Validate(in.FilePath)
 	if err != nil {
@@ -68,13 +62,10 @@ func (s *Conn) Write(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput)
 	unlock := s.Sess.LockFile(resolved)
 	defer unlock()
 
-	// Step 1: does the target exist, and with which mode/size/mtime? The
-	// stat doubles as the gate's "current state" sample (editFlow step 1).
+	// Does the target exist, and with which mode? A directory is rejected.
 	var (
 		exists bool
 		mode   = os.FileMode(0o644) // §5.2: new files get 0644
-		size   int64
-		mtime  time.Time
 	)
 	err = s.Retry.Do(func() error {
 		return s.Roots.WithRoot(resolved, func(root *os.Root, rel string) error {
@@ -83,7 +74,7 @@ func (s *Conn) Write(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput)
 				if info.IsDir() {
 					return errmsg.EIsDir(resolved)
 				}
-				exists, mode, size, mtime = true, info.Mode().Perm(), info.Size(), info.ModTime()
+				exists, mode = true, info.Mode().Perm()
 				return nil
 			}
 			if errors.Is(err, fs.ErrNotExist) {
@@ -99,75 +90,13 @@ func (s *Conn) Write(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput)
 		return nil, nil, mapFSErr(err, resolved)
 	}
 
-	claimed := false
-	if exists {
-		// §5.2 (unified gate): an existing target demands a CURRENT read —
-		// the same fence editFlow applies at its step 2. No marker at all is
-		// the never-read EStaleRead variant (with no read knowledge, any
-		// current state counts as changed-since-last-known); a marker that no
-		// longer matches the stat above is the stale variant. The remedy is
-		// identical either way: read, then write.
-		switch s.Sess.Compare(resolved, size, mtime) {
-		case session.StatusUnknown:
-			return nil, nil, errmsg.EStaleReadNeverRead(resolved)
-		case session.StatusStale:
-			return nil, nil, errmsg.EStaleRead(resolved)
-		}
-		// Pre-write re-check (editFlow step 4 mirrored): a writer that moved
-		// the file between the stat above and the rename — cross-token or
-		// out-of-band, invisible to this token's per-path lock — makes this
-		// EStaleRead instead of a silent wholesale overwrite of its work.
-		cursize, curmtime, _, err := s.statFile(resolved)
-		if err != nil {
-			return nil, nil, mapFSErr(err, resolved)
-		}
-		if cursize != size || !curmtime.Equal(mtime) {
-			return nil, nil, errmsg.EStaleRead(resolved)
-		}
-	} else {
-		// §5.2: claim the name exclusively; a concurrent creator beats us to
-		// the O_EXCL and the call reports the never-read EStaleRead variant
-		// (the file now exists with no read behind it).
-		err = s.Retry.Do(func() error {
-			return s.Roots.WithRoot(resolved, func(root *os.Root, rel string) error {
-				f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-				if err != nil {
-					if errors.Is(err, fs.ErrExist) {
-						return errmsg.EStaleReadNeverRead(resolved)
-					}
-					if errors.Is(err, fs.ErrNotExist) {
-						// The parent vanished between validation and now.
-						return errmsg.EParentMissing(filepath.Dir(resolved))
-					}
-					return err
-				}
-				return f.Close()
-			})
-		})
-		if err != nil {
-			return nil, nil, mapFSErr(err, resolved)
-		}
-		claimed = true
-	}
-
 	if err := s.atomicWrite(resolved, []byte(in.Content), mode); err != nil {
-		if claimed {
-			// The claim is an empty file we created; on failure restore the
-			// pre-call state so a retry is not blocked by the never-read
-			// EStaleRead variant against a file the caller never saw. Best
-			// effort.
-			_ = s.Retry.Do(func() error {
-				return s.Roots.WithRoot(resolved, func(root *os.Root, rel string) error {
-					return root.Remove(rel)
-				})
-			})
+		if !exists && errors.Is(err, fs.ErrNotExist) {
+			// The parent vanished between validation and now.
+			return nil, nil, errmsg.EParentMissing(filepath.Dir(resolved))
 		}
 		return nil, nil, mapFSErr(err, resolved)
 	}
-
-	// §5.2: a successful write means the content is known — record the
-	// marker (edits may follow without a fresh read).
-	s.markKnown(resolved, int64(len(in.Content)))
 
 	// §5.7: on the success path only (errors keep their §6 catalog surface),
 	// scan the received content for suspicious control characters and ride
@@ -177,38 +106,6 @@ func (s *Conn) Write(ctx context.Context, _ *mcp.CallToolRequest, in WriteInput)
 		s.log().Warn("suspicious content in write", "path", resolved, "warning", warning)
 	}
 	return nil, any(writeAck{BytesWritten: int64(len(in.Content)), Warning: warning}), nil
-}
-
-// markKnown records a fresh post-write marker for resolved. If the stat
-// fails (e.g. a late backend hiccup) the write still succeeded, so a
-// deliberately stale marker is recorded (size only, zero mtime): the next
-// modifying call then reports EStaleRead and forces a re-read — the safe
-// direction.
-func (s *Conn) markKnown(resolved string, fallbackSize int64) (int64, time.Time) {
-	var (
-		size  int64
-		mtime time.Time
-	)
-	st, err := runFS(s, resolved, func() (os.FileInfo, error) {
-		var info os.FileInfo
-		err := s.Roots.WithRoot(resolved, func(root *os.Root, rel string) error {
-			i, err := root.Stat(rel)
-			if err != nil {
-				return err
-			}
-			info = i
-			return nil
-		})
-		return info, err
-	})
-	if err != nil {
-		s.log().Warn("post-write stat failed; recording stale marker", "path", resolved, "err", err)
-		size, mtime = fallbackSize, time.Time{}
-	} else {
-		size, mtime = st.Size(), st.ModTime()
-	}
-	s.Sess.MarkRead(resolved, size, mtime)
-	return size, mtime
 }
 
 // statFile stats resolved through the Root/retry pipeline.
@@ -235,8 +132,7 @@ func (s *Conn) statFile(resolved string) (size int64, mtime time.Time, mode os.F
 // (prefix .file-edit-mcp-), full content written, chmod to the final mode
 // (the caller decides: original mode for existing targets, 0644 for new),
 // then rename over the target. Any failure removes the temp file; the
-// target either keeps its old content or (for new files) was claimed
-// separately and is cleaned by the caller.
+// target either keeps its old content or (for new files) never appears.
 //
 // os.Root has no CreateTemp in Go 1.27, so the temp file is created with
 // OpenFile(O_WRONLY|O_CREATE|O_EXCL) plus a random name — the O_EXCL loop

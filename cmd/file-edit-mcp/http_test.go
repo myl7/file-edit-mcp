@@ -4,13 +4,10 @@
 // write→read E2E round trip, instructions coverage) and by raw POSTs in the
 // exact shapes the 2026-07-28 protocol (SEP-2567, the stateless handshake
 // ChatGPT custom connectors require) prescribes: server/discover and
-// header-stamped tools/call. Plus the marker semantics in both scopes the
-// token-as-session model defines (within one token: one read anywhere
-// unlocks that token's writes across all its stateless requests; across
-// tokens: markers are isolated — the never-read EStaleRead variant — while
-// any writer stales every other token's marker — the stale variant; a
-// never-read file stays fenced off with the never-read variant) and the
-// token-path routing (everything but /{token}/mcp is a mux 404).
+// header-stamped tools/call. Plus the no-read-required write semantics
+// across requests and tokens (any token edits or writes any file without a
+// prior read, including after another token's or an out-of-band change)
+// and the token-path routing (everything but /{token}/mcp is a mux 404).
 
 package main
 
@@ -132,8 +129,7 @@ func connectHTTP(t *testing.T, ts *httptest.Server) *mcp.ClientSession {
 // client-side bookkeeping: the initialize response carries no
 // Mcp-Session-Id (stateless never issues one; the SDK client tolerates
 // that), and every request is served by a fresh per-request server over
-// the token's dedicated tools.Conn — per-token marker scope (see
-// tools.Conn) with cross-request persistence within the token. The
+// the token's dedicated tools.Conn (see tools.Conn). The
 // endpoint carries the token in the path, as production clients must.
 func connectHTTPToken(t *testing.T, ts *httptest.Server, token string) *mcp.ClientSession {
 	t.Helper()
@@ -215,91 +211,10 @@ func TestHTTPWriteReadE2E(t *testing.T) {
 	}
 }
 
-// TestHTTPProcessWideMarkers pins the approved marker semantics of the
-// stateless transport: the read-before-write markers live on ONE Conn for
-// the whole process, so client-session boundaries no longer isolate them.
-// A's read unlocks B's edit (the never-read EStaleRead variant means "not
-// read anywhere in this process"); a change the process never saw (an
-// out-of-band disk write — anything this process wrote refreshed the
-// marker, because then the content is known) is still the stale EStaleRead
-// variant; a file no request ever read stays fenced off with the never-read
-// variant. The old TestHTTPSessionIsolation asserted the opposite first
-// arm; that isolation is deliberately gone (see tools.Conn).
-func TestHTTPProcessWideMarkers(t *testing.T) {
-	ts, dir := startHTTPTestServer(t)
-	a := connectHTTP(t, ts)
-	b := connectHTTP(t, ts)
-	path := filepath.Join(dir, "shared.txt")
-	if err := os.WriteFile(path, []byte("v0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// A reads; the marker lands on the process-wide Conn.
-	if text, isErr := httpCallTool(t, a, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("A read: unexpected error: %s", text)
-	}
-
-	// B edits without any read of its own: SUCCEEDS — A's read is process-
-	// wide. (This exact call hit the never-read EStaleRead variant under
-	// per-session markers.)
-	if text, isErr := httpCallTool(t, b, "edit", map[string]any{
-		"file_path": path, "old_string": "v0", "new_string": "from B",
-	}); isErr {
-		t.Fatalf("B edit after A's read: unexpected error: %s", text)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "from B\n" {
-		t.Fatalf("disk = %q, want B's edit applied", got)
-	}
-
-	// An out-of-band change (a host-side editor, anything but this process):
-	// no request of ours saw it, so the process marker is stale and A's edit
-	// is rejected EStaleRead instead of silently overwriting it.
-	if err := os.WriteFile(path, []byte("out-of-band\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	text, isErr := httpCallTool(t, a, "edit", map[string]any{
-		"file_path": path, "old_string": "out-of-band", "new_string": "from A",
-	})
-	if !isErr || !strings.Contains(text, "file changed since last read") {
-		t.Fatalf("A edit after out-of-band change: (isErr=%v) %q, want EStaleRead", isErr, text)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "out-of-band\n" {
-		t.Errorf("disk = %q, want the out-of-band content untouched by the rejected edit", got)
-	}
-
-	// Recovery: A re-reads (fresh process marker), and A's edit now lands.
-	if text, isErr := httpCallTool(t, a, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("A re-read: unexpected error: %s", text)
-	}
-	if text, isErr := httpCallTool(t, a, "edit", map[string]any{
-		"file_path": path, "old_string": "out-of-band", "new_string": "from A",
-	}); isErr {
-		t.Fatalf("A edit after re-read: unexpected error: %s", text)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "from A\n" {
-		t.Errorf("disk = %q, want A's edit after the re-read", got)
-	}
-
-	// A never-read existing file stays fenced off for everyone: the
-	// never-read EStaleRead variant.
-	unseen := filepath.Join(dir, "unseen.txt")
-	if err := os.WriteFile(unseen, []byte("never read\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	text, isErr = httpCallTool(t, b, "write", map[string]any{
-		"file_path": unseen, "content": "x\n",
-	})
-	if !isErr || !strings.Contains(text, "has not been read in this session; read it before writing") {
-		t.Fatalf("write to never-read file: (isErr=%v) %q, want the never-read EStaleRead variant", isErr, text)
-	}
-}
-
-// TestHTTPWriteReadEditAcrossRequests pins same-token cross-request marker
-// persistence in its minimal full shape: write→read→edit as THREE separate
-// stateless requests under one token. Each request runs through its own
-// fresh per-request server; the edit only lands because the token's Conn
-// carries the write's and the read's markers across the request boundaries
-// (TestHTTPWriteReadE2E covers the write→read prefix; this adds the edit).
+// TestHTTPWriteReadEditAcrossRequests: write→read→edit as THREE separate
+// stateless requests under one token, each through its own fresh
+// per-request server (TestHTTPWriteReadE2E covers the write→read prefix;
+// this adds the edit).
 func TestHTTPWriteReadEditAcrossRequests(t *testing.T) {
 	ts, dir := startHTTPTestServer(t)
 	cs := connectHTTP(t, ts)
@@ -365,16 +280,12 @@ func TestHTTPMultiTokenRouting(t *testing.T) {
 	}
 }
 
-// TestHTTPCrossTokenIsolation is the headline token-as-session test: two
-// tokens, two dedicated Conns, one file — the cross-client isolation the
-// stateless protocol removed, restored along the credential axis. The
-// never-read EStaleRead variant is per token (A's read does not authorize
-// B's edit); ANY writer stales every other token's marker because the
-// stale variant compares against the file's CURRENT state (B's successful
-// edit leaves A's marker stale → A gets the stale variant; an out-of-band
-// disk write stales both); a never-read file is fenced off for both tokens;
-// each re-read re-arms only that token.
-func TestHTTPCrossTokenIsolation(t *testing.T) {
+// TestHTTPNoReadRequired: two tokens, one file, and no read anywhere. Each
+// token's edit/write lands without a prior read of its own — after the other
+// token's change and after an out-of-band disk change alike — because the
+// tools never require one; every edit runs against the file's current
+// bytes.
+func TestHTTPNoReadRequired(t *testing.T) {
 	const tokA, tokB = "iso-token-a", "iso-token-b"
 	ts, dir := startMultiTokenHTTPTestServer(t, tokA, tokB)
 	a := connectHTTPToken(t, ts, tokA)
@@ -384,111 +295,42 @@ func TestHTTPCrossTokenIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A reads F: the marker lands on token A's Conn only.
-	if text, isErr := httpCallTool(t, a, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("A read: unexpected error: %s", text)
+	steps := []struct {
+		name string
+		cs   *mcp.ClientSession
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"B edit", b, "edit", map[string]any{"file_path": path, "old_string": "v0", "new_string": "from B"}, "from B\n"},
+		{"A edit after B", a, "edit", map[string]any{"file_path": path, "old_string": "from B", "new_string": "from A"}, "from A\n"},
+		{"B write", b, "write", map[string]any{"file_path": path, "content": "rewritten by B\n"}, "rewritten by B\n"},
 	}
-
-	// B's edit without a read of its own: the never-read EStaleRead variant —
-	// A's read does not authorize B (the exact call that SUCCEEDS under one
-	// shared Conn in TestHTTPProcessWideMarkers, fenced again now that
-	// markers are per token).
-	text, isErr := httpCallTool(t, b, "edit", map[string]any{
-		"file_path": path, "old_string": "v0", "new_string": "from B",
-	})
-	if !isErr || !strings.Contains(text, "has not been read in this session; read it before writing") {
-		t.Fatalf("B edit after A's read: (isErr=%v) %q, want the never-read EStaleRead variant", isErr, text)
-	}
-
-	// B reads F, then B's edit succeeds.
-	if text, isErr := httpCallTool(t, b, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("B read: unexpected error: %s", text)
-	}
-	if text, isErr := httpCallTool(t, b, "edit", map[string]any{
-		"file_path": path, "old_string": "v0", "new_string": "from B",
-	}); isErr {
-		t.Fatalf("B edit after B's read: unexpected error: %s", text)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "from B\n" {
-		t.Fatalf("disk = %q, want B's edit applied", got)
-	}
-
-	// A's marker predates B's write: A's edit is EStaleRead — never a silent
-	// overwrite of what B just landed.
-	text, isErr = httpCallTool(t, a, "edit", map[string]any{
-		"file_path": path, "old_string": "from B", "new_string": "from A",
-	})
-	if !isErr || !strings.Contains(text, "file changed since last read") {
-		t.Fatalf("A edit after B's write: (isErr=%v) %q, want EStaleRead", isErr, text)
-	}
-
-	// Recovery for A: re-read (fresh marker on A's Conn), then edit.
-	if text, isErr := httpCallTool(t, a, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("A re-read: unexpected error: %s", text)
-	}
-	if text, isErr := httpCallTool(t, a, "edit", map[string]any{
-		"file_path": path, "old_string": "from B", "new_string": "from A",
-	}); isErr {
-		t.Fatalf("A edit after re-read: unexpected error: %s", text)
-	}
-	if got, _ := os.ReadFile(path); string(got) != "from A\n" {
-		t.Fatalf("disk = %q, want A's edit applied", got)
-	}
-
-	// A never-read existing file stays fenced off for BOTH tokens with the
-	// never-read EStaleRead variant.
-	unseen := filepath.Join(dir, "unseen-cross.txt")
-	if err := os.WriteFile(unseen, []byte("never read\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for name, cs := range map[string]*mcp.ClientSession{"A": a, "B": b} {
-		text, isErr = httpCallTool(t, cs, "write", map[string]any{
-			"file_path": unseen, "content": "x\n",
-		})
-		if !isErr || !strings.Contains(text, "has not been read in this session; read it before writing") {
-			t.Errorf("token %s write to never-read file: (isErr=%v) %q, want the never-read EStaleRead variant", name, isErr, text)
+	for _, st := range steps {
+		if text, isErr := httpCallTool(t, st.cs, st.tool, st.args); isErr {
+			t.Fatalf("%s: unexpected error: %s", st.name, text)
+		}
+		if got, _ := os.ReadFile(path); string(got) != st.want {
+			t.Fatalf("%s: disk = %q, want %q", st.name, got, st.want)
 		}
 	}
 
-	// An out-of-band disk write (a host-side editor, anything but this
-	// process) stales BOTH tokens' markers: each Conn compares its own
-	// last-seen state against the moved file, so each must reject with
-	// EStaleRead rather than silently overwrite.
+	// An out-of-band disk write: both tokens still edit/write directly.
 	if err := os.WriteFile(path, []byte("out-of-band\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for name, cs := range map[string]*mcp.ClientSession{"A": a, "B": b} {
-		text, isErr = httpCallTool(t, cs, "edit", map[string]any{
-			"file_path": path, "old_string": "out-of-band", "new_string": "from " + name,
-		})
-		if !isErr || !strings.Contains(text, "file changed since last read") {
-			t.Errorf("token %s edit after out-of-band change: (isErr=%v) %q, want EStaleRead", name, isErr, text)
-		}
-	}
-	if got, _ := os.ReadFile(path); string(got) != "out-of-band\n" {
-		t.Errorf("disk = %q, want the out-of-band content untouched by the rejected edits", got)
-	}
-
-	// Until each re-reads: B first (its fresh marker arms its edit), then A
-	// (B's edit moved the file again, so A needs its own re-read).
-	if text, isErr := httpCallTool(t, b, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("B re-read: unexpected error: %s", text)
-	}
-	if text, isErr := httpCallTool(t, b, "edit", map[string]any{
-		"file_path": path, "old_string": "out-of-band", "new_string": "from B again",
-	}); isErr {
-		t.Fatalf("B edit after re-read: unexpected error: %s", text)
-	}
-	if text, isErr := httpCallTool(t, a, "read", map[string]any{"file_path": path}); isErr {
-		t.Fatalf("A re-read: unexpected error: %s", text)
-	}
 	if text, isErr := httpCallTool(t, a, "edit", map[string]any{
-		"file_path": path, "old_string": "from B again", "new_string": "from A again",
+		"file_path": path, "old_string": "out-of-band", "new_string": "from A again",
 	}); isErr {
-		t.Fatalf("A edit after re-read: unexpected error: %s", text)
+		t.Fatalf("A edit after out-of-band change: unexpected error: %s", text)
 	}
-	if got, _ := os.ReadFile(path); string(got) != "from A again\n" {
-		t.Errorf("disk = %q, want A's edit after both tokens re-read", got)
+	if text, isErr := httpCallTool(t, b, "write", map[string]any{
+		"file_path": path, "content": "final\n",
+	}); isErr {
+		t.Fatalf("B write after A's edit: unexpected error: %s", text)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "final\n" {
+		t.Errorf("disk = %q, want %q", got, "final\n")
 	}
 }
 
