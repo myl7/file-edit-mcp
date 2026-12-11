@@ -30,15 +30,11 @@
   stateless 无会话：GET/DELETE 一律 405、响应不设 `Mcp-Session-Id`，连接开/关日志无从谈起
   （已删），审计面是前置 nginx 的 access log。**每请求一个 `*mcp.Server`**（GetServer 回调；
   SDK 文档明示可每次返回新实例），**每 token 一个 `tools.Conn`、一个专属 StreamableHTTPHandler
-  实例、一条精确匹配路由**——**token 即会话身份**（token-as-session，§7）：无会话协议没有会话
-  可隔离，但凭证轴仍在，跨客户端隔离沿 token 恢复。标记语义随此作用域：写栅栏 EStaleRead **按
-  token 判定**（未读与读后被改两个文案变体共用一个代号；token A 下读过某文件不授权 token B
-  下写它）；stale 判定与文件**当前状态**比较，任何写者——另一 token 或进程外磁盘改动——都把
-  其他所有 token 对该路径的标记打 stale；同一 token 内标记跨 stateless 请求持久（进程重启即
-  重置；per-request Conn 会令标记随请求重置、每次写都被栅栏拦下直到重新 read，故 Conn 在回调
-  外构造、闭包绑定、回调内不解析路径）。跨 token 同文件
-  并发无需共享锁也安全：原子 temp+rename 写入 + 写前重 stat，输家得 EStaleRead，绝不静默覆盖；
-  同 token 内同路径写仍由该 token 的锁表串行化。多个 stateless handler 实例不共享任何会冲突的
+  实例、一条精确匹配路由**——每个客户端一条 URL，可按客户端发放/吊销（Conn 在回调外构造、
+  闭包绑定、回调内不解析路径）。**不跟踪任何已读状态**：write/edit/multi_edit 在任何 token 下
+  都不要求先 read。跨 token 同文件并发无需共享锁也安全：原子 temp+rename 写入 + edit 写前重
+  stat，编辑途中文件被改 → EFileChanged（未落盘、直接重试），绝不丢失并发写入；同路径操作另由
+  进程级路径锁串行化。多个 stateless handler 实例不共享任何会冲突的
   状态（对 go-sdk v1.7.0 核实：handler 只持有自身 GetServer 回调/选项/会话簿记，stateless 路径
   每请求连一个临时会话并随请求结束关闭，会话表不落条目）。**不再前置 nginx basic auth**：
   token 即唯一鉴权，轮换 = 改环境变量 + 重建容器。
@@ -74,7 +70,7 @@ internal/pathguard/              路径校验管线（纯逻辑，可穷举测�
 internal/editengine/             Edit/MultiEdit 纯函数引擎（字节精确匹配）
 internal/lineio/                 Read 的行切分、截断、行号、footer
 internal/contentwarn/            写入内容可疑控制字符检测 + 告警文案（write/edit/multi_edit 公共，§5.7）
-internal/session/                会话内已读跟踪 + 每路径互斥
+internal/session/                每路径互斥
 internal/cifsops/                errno 分类、退避重试、os.Root 池
 internal/tools/                  八个 MCP 工具 handler（组装层）
 internal/errmsg/                 错误消息目录（唯一允许拼错误文案的地方）
@@ -144,16 +140,11 @@ upload 另标 open-world（出站下载）。
 
 参数：`file_path`(必)、`content`(必，完整内容)。只用于新建和整体重写，不追加。
 
-- 目标已存在时过与 edit 同一的新鲜度栅栏（write 的栅栏在此变更中与 edit/multi_edit 统一，
-  此前 write 只查「读过没有」、不复查新鲜度）：本会话未读过 → `EStaleRead`（未读变体）；
-  上次 read 后文件变了（size 或 mtime）→ `EStaleRead`（stale 变体）。补救一致：先 read 再写。
-- 目标不存在时以 `O_EXCL` 新建；若并发被抢先创建 → `EStaleRead`（未读变体：文件已存在而
-  本会话没读过它）。
-- 落盘前重 stat：size/mtime 与栅栏判定时不一致 → `EStaleRead`（防并发覆盖，同 §5.3）。
+- **不要求先 read**：对现在的模型来说先读后写是 harness 强加的负担，已去掉。整体重写的结果
+  不依赖旧内容，目标存在与否、是否被读过、读后是否被改都直接写。
 - 原子写：同目录临时文件（前缀 `.file-edit-mcp-`）→ 写入 → `chmod`（已存在文件沿用原 mode，
   新文件 0644）→ `rename` 覆盖目标。失败清理临时文件。CIFS 上 mode 是装饰性的，尽力而为。
 - 父目录不存在 → `EParentMissing`（不自动建目录）。
-- 成功后更新会话已读标记（内容即已知）。
 
 ### 5.3 edit
 
@@ -162,10 +153,11 @@ upload 另标 open-world（出站下载）。
 - **逐字节精确匹配**：包含空白和缩进，不做 trim、不做缩进重排、不做任何模糊回退。
 - `old_string` 为空 → `EEmptyOld`；`old_string == new_string` → `ENoop`。
 - `replace_all=false` 时要求唯一：0 次命中 → `ENoMatch`；多于 1 次 → `EAmbiguous`（给次数和前 5 处行号）。
-- 文件不存在 → `ENotExist`（与匹配失败是两个错误，不许合并）；未读 → `EStaleRead`（未读
-  变体）；上次 read 后文件变了（size 或 mtime）→ `EStaleRead`（stale 变体）。
+- 文件不存在 → `ENotExist`（与匹配失败是两个错误，不许合并）。
+- **不要求先 read**：匹配始终针对文件当前字节，未读过或读后被改都照常编辑。
 - 全部编辑在内存中应用完、通过校验后才落盘（同 §5.2 的原子写路径）。
-- 落盘前若 mtime/size 与 read 时记录不一致 → `EStaleRead`（防并发覆盖）。
+- 落盘前重 stat：mtime/size 与本次 edit 自己读取时不一致 → `EFileChanged`（并发写者在本次
+  读写之间改了文件；未落盘，补救是直接重试，防丢失更新）。
 
 ### 5.4 multi_edit
 
@@ -211,7 +203,7 @@ upload 另标 open-world（出站下载）。
   被提前解释」的残留形状。位置 1-based：行按 `\n` 切、列按 rune 计；按码点分组，全部
   分组合计最多列 5 处，超出折叠为 `+N more`。
 - 扫描对象：write 的 `content`、edit 的 `new_string`、multi_edit 的各 `edits[i].new_string`
-  （告警按 1-based `edit #i` 归属）。**不扫 `old_string`**：它来自已读文件，对既有损坏
+  （告警按 1-based `edit #i` 归属）。**不扫 `old_string`**：它须匹配文件里已有的字节，对既有损坏
   每次编辑重复告警只是噪音。
 - 文案（英文，`internal/contentwarn` 是唯一组装点）：只声称「很可能在到达本工具之前被
   上游转义损坏」，**绝不声称服务器造成损坏**；明示「文件按收到内容原样写入」；给出可
@@ -228,7 +220,7 @@ upload 另标 open-world（出站下载）。
 - 已存在目录 → `exists`（含允许根本身）；已有普通文件/不适用类型 → `ENotDir`；
   并发创建撞 EEXIST 后重新 stat 按类型收敛。权限 0755（umask/共享挂载可修饰，同 §5.2
   「mode 装饰性」立场）。
-- 无 read marker（目录无内容新鲜度），但走同一 §7 锁序；操作预算 25s（`Retrier.DoContext`，
+- 走同一 §7 锁序；操作预算 25s（`Retrier.DoContext`，
   可取消退避——内核阻塞仍不可强断，见 §8）。不重建、不改权限于已存在目录。
 
 ### 5.9 upload
@@ -241,8 +233,7 @@ upload 另标 open-world（出站下载）。
 
 - **状态语义**：`created` = 新建；`skipped` = 已下载并**逐字节比较**与既有目标相同（不得凭
   存在或 ETag 判断）；`failed` = 逐项错误。**upload 永不覆盖已有目标**：内容不同 →
-  `EExistsConflict`；比较期间 size/mtime 不稳 → `ETargetChanged`（补救是重试 upload，
-  不是去 read——与 EStaleRead 的语义分界）。
+  `EExistsConflict`；比较期间 size/mtime 不稳 → `ETargetChanged`（补救是重试 upload）。
 - **调用级错误**（SDK 包成 IsError、无逐项结果）：空数组/超上限/字段缺失/URL 超长 →
   `EInvalidBatch`；进程并发批次满（4）→ `EBusy`（立即拒绝，不排队）。
 - **聚合契约**：进入批处理后一切失败逐项报告，全部输入项都有结果；**只要有 failed 项
@@ -286,9 +277,6 @@ upload 另标 open-world（出站下载）。
   Warn 日志——降级是显式可见的模式，不是静默回退。提交段返回 backend 类错误可能已生效：
   §8 重试的每次尝试按当前状态重建（目标在→比较；缺→再 Link），不猜测成功。
   进程崩溃可能遗留 `.file-edit-mcp-` 前缀临时文件：人工清理步骤见 README，不按前缀盲删。
-- **freshness 例外**：upload 不要求 read（比较用内部哈希，不授权后续文本覆盖）；
-  created/skipped 均不记 marker；created 后对调用 token 执行 `Sess.Forget` 清旧标记，
-  不动其它 token 的标记。
 - **HTTP/CIFS 重试分离**：HTTP 错误与下载网络错误**不**自动重试（§5.9 首版）；只有落盘
   阶段的存储类错误按 §8 重试——流式中途存储失败时关闭 body、清理临时文件、在原预算内
   **从零重新 GET**（绝不续写半份临时文件）；日志区分远端读错误与本地写错误。
@@ -308,7 +296,7 @@ upload 另标 open-world（出站下载）。
 | EAmbiguous | `old_string matches %d times in %s (first at line(s) %s). Include more surrounding context in old_string to make it unique, or set replace_all=true.` |
 | ENoop | `old_string is identical to new_string; nothing to do` |
 | EEmptyOld | `old_string is empty; it would match everywhere. Provide the exact text to replace.` |
-| EStaleRead | 未读变体：`file has not been read in this session; read it before writing: %s`；stale 变体：`file changed since last read; read it again before editing: %s` |
+| EFileChanged | `file changed while being edited; nothing was written, retry the edit: %s`（edit/multi_edit 写前重 stat，§5.3） |
 | EBackend | `storage backend is unreachable or waking up (CIFS soft mount): %v. Retry shortly; if it persists, check the share server.` |
 | EEditIndex | `edit #%d failed: %v`（multi_edit 包裹层） |
 | ENotDir | `path exists and is not a directory: %s`（mkdir，§5.8） |
@@ -324,7 +312,7 @@ upload 另标 open-world（出站下载）。
 | EImageType | `content is not an accepted image type: %s`（§5.9） |
 | EDuplicateTarget | `duplicate target path in this batch: %s`（§5.9） |
 | EExistsConflict | `target exists with different content; upload never overwrites: %s`（§5.9） |
-| ETargetChanged | `target changed while being compared; retry the upload: %s`（§5.9——**不是** EStaleRead：没有可重读的内容，补救是重试 upload） |
+| ETargetChanged | `target changed while being compared; retry the upload: %s`（§5.9，补救是重试 upload） |
 
 upload 的成功 ack 另携带 `warning_code` 常量（非错误）：`ETempCleanup`（提交成功但临时名
 删除失败，遗留文件供运营清理）、`EAtomicDegraded`（走降级发布，§5.9）。`EAtomicPublishUnsupported`
@@ -332,24 +320,18 @@ upload 的成功 ack 另携带 `warning_code` 常量（非错误）：`ETempClea
 
 要求：每条错误说清原因 + 给可操作的下一步；不回显整段原文或整个文件。
 
-EStaleRead 是唯一的写栅栏代号（原先独立的「未读就写」代号已并入）：未读与读后被改两个文案
-变体共用一个 sentinel（`errors.Is` 同真），因为模型侧补救一致——先 read 再写；write 工具的
-栅栏在同一次变更中与 edit/multi_edit 统一（此前 write 只查读过没有、不复查新鲜度）。
+没有任何「先读后写」类错误：原先的 EStaleRead（未读/读后被改）写栅栏已整体移除。
 
 ## 7. 会话与并发
 
 - 「会话」= 一个 MCP 客户端连接的生命周期——该等式现仅对 stdio 成立（一进程一连接）。HTTP
-  模式 stateless（§0）：每请求一个 server 实例，注册在该 token 的专属 Conn 上——**token 即
-  会话身份**：已读跟踪与路径锁表的作用域是 **token**。写栅栏 EStaleRead 按 token 判定（未读
-  变体实现跨 token 隔离：token A 的读不授权 token B 的写）；stale 变体对文件当前状态比较，
-  任何写者（另一 token 或进程外改动）把其他 token 的标记打 stale；同 token 内标记跨请求持久、
-  随进程重启重置。统一栅栏（write/edit/multi_edit 同一判定）沿此作用域不变；
-  同路径写串行化在 token 内由该 token 的锁表保证，跨 token 由原子 temp+rename + 写前重 stat
-  兜底（输家 EStaleRead，绝不静默覆盖）。
-- `internal/session`：`map[resolvedPath]marker{size, mtime}`（read 成功时记录），外加
-  `PathLocks` 每路径互斥表做同路径串行化（cap-1 通道信号量，`LockContext` 支持按 deadline
+  模式 stateless（§0）：每请求一个 server 实例，注册在该 token 的专属 Conn 上，路径锁表的
+  作用域是 token。不跟踪已读状态，任何工具都不要求先 read；同路径串行化在 token 内由该 token
+  的锁表保证，跨 token 由进程级路径锁 + 原子 temp+rename + edit 写前重 stat 兜底（编辑途中被改
+  → EFileChanged，绝不丢失并发写入）。
+- `internal/session`：`PathLocks` 每路径互斥表做同路径串行化（cap-1 通道信号量，`LockContext` 支持按 deadline
   放弃等待——upload 的比较/提交段等锁不再无限期阻塞）。全程持锁访问。
-- **进程级路径锁**（`Shared.plocks`，同一 `PathLocks` 机制、独立实例、不混 marker）：跨 token
+- **进程级路径锁**（`Shared.plocks`，同一 `PathLocks` 机制、独立实例）：跨 token
   的同路径串行化，让 upload 的比较/发布与文本工具的整操作互斥。锁序固定：
   **进程级路径锁 → Session 路径锁 → Root 租约**；任何 handler 同时只锁一条路径。upload 在
   **下载完成后**才取目标锁（等待可取消），慢网络不阻塞普通编辑。
@@ -391,7 +373,7 @@ errno 两类（`errors.Is` + syscall.Errno 判断）：
 5. 父目录不存在（write 新文件）→ EParentMissing。
 6. 路径越界：`..` 穿越、符号链接指向界外（用 tmp fixture 造真链接）、盘符形路径、相对路径。
 7. MultiEdit 第 i 项失败 → 整体不落盘、文件内容不变。
-8. 未读就写 / 读后被改 → EStaleRead 未读变体 / stale 变体（write/edit/multi_edit 同一判定）。
+8. 不要求先读：未读就写/编辑、读后被改再写/编辑都直接成功；edit 读写之间被并发改动 → EFileChanged、不落盘。
 9. rename 原子性：写失败时目标文件保持原内容、无残留临时文件。
 10. errno 分类：backend 类触发重试、ENOENT 不触发（用注入的假 op 函数测）。
 11. glob 的 mtime 排序、上限截断报告。
@@ -414,8 +396,7 @@ mkdir/upload 补充（§5.8/§5.9）：
 18. 重试/取消：DoContext 退避中取消立即返回；存储流失败从零重下（恰好 2 次 fetch）；
     网络错误不重试（恰好 1 次 fetch）。
 19. 并发/freshness：并发下载 ≤4（假 RT 门闩实测）、批次满 EBusy、重复目标 EDuplicateTarget
-    且不 fetch、upload 不记 marker、created 后 Forget（旧标记失效，edit 需重读）、
-    非图片扩展名预检不 fetch。
+    且不 fetch、非图片扩展名预检不 fetch。
 
 Diff-XYZ 第一层评测（仅验证 apply 逻辑，不下结论）：脚本从 HF datasets-server rows API
 取 30 条（固定种子、五种语言各 6 条）落成 `testdata/diffxyz-30.jsonl`（入库，测试不碰网络），

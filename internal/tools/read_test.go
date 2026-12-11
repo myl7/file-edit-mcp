@@ -10,7 +10,7 @@ import (
 )
 
 func TestReadBasic(t *testing.T) {
-	cs, s, dir := startTestServer(t)
+	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "hello.txt")
 	writeDisk(t, path, "l1\nl2\nl3\n", 0o644)
 
@@ -21,19 +21,6 @@ func TestReadBasic(t *testing.T) {
 	}
 	if out.Footer != "" {
 		t.Errorf("Footer = %q, want empty (read reached EOF)", out.Footer)
-	}
-
-	// A successful read records the session marker (§7).
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m, ok := s.Sess.Lookup(path)
-	if !ok {
-		t.Fatal("no session marker after read")
-	}
-	if m.Size != info.Size() {
-		t.Errorf("marker size = %d, want %d", m.Size, info.Size())
 	}
 }
 
@@ -104,18 +91,5 @@ func TestReadInvalidUTF8Sanitized(t *testing.T) {
 	}
 	if !strings.Contains(out.Content, "ok") {
 		t.Errorf("Content %q lost the valid tail", out.Content)
-	}
-}
-
-func TestReadMarksSessionForWrite(t *testing.T) {
-	cs, _, dir := startTestServer(t)
-	path := filepath.Join(dir, "flow.txt")
-	writeDisk(t, path, "before\n", 0o644)
-
-	// The read marker is what unblocks a later write (§5.2).
-	readTool(t, cs, path, nil)
-	wantOK(t, cs, "write", map[string]any{"file_path": path, "content": "after\n"})
-	if got := diskFile(t, path); got != "after\n" {
-		t.Errorf("disk = %q, want %q", got, "after\n")
 	}
 }

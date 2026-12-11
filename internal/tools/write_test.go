@@ -23,7 +23,7 @@ type writeAckJSON struct {
 	Warning      string `json:"warning"`
 }
 
-func TestWriteNewFileAndMarker(t *testing.T) {
+func TestWriteNewFileThenEdit(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "new.txt")
 
@@ -43,8 +43,7 @@ func TestWriteNewFileAndMarker(t *testing.T) {
 		t.Errorf("temp residue after successful write: %v", residue)
 	}
 
-	// §5.2: a successful write marks the content known — a follow-up edit
-	// needs no fresh read.
+	// A follow-up edit needs no read.
 	wantOK(t, cs, "edit", map[string]any{
 		"file_path": path, "old_string": "v1", "new_string": "v2",
 	})
@@ -53,50 +52,36 @@ func TestWriteNewFileAndMarker(t *testing.T) {
 	}
 }
 
+// TestWriteUnreadExisting: write replaces an existing file the caller never
+// read — there is no read-before-write gate.
 func TestWriteUnreadExisting(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	path := filepath.Join(dir, "exists.txt")
 	writeDisk(t, path, "external\n", 0o644)
 
-	// §9 matrix row 8: exists but never read this session — the never-read
-	// EStaleRead variant (the gate's stale wording must NOT fire here).
-	wantErr(t, cs, "write", map[string]any{"file_path": path, "content": "x\n"},
-		"file has not been read in this session", path)
-	if got := diskFile(t, path); got != "external\n" {
-		t.Errorf("disk changed on rejected write: %q", got)
+	wantOK(t, cs, "write", map[string]any{"file_path": path, "content": "x\n"})
+	if got := diskFile(t, path); got != "x\n" {
+		t.Errorf("disk = %q, want %q", got, "x\n")
 	}
 }
 
-// TestWriteStaleAfterOutOfBandChange pins the unified gate on write: a
-// wholesale rewrite of a file that changed since the caller's read is
-// EStaleRead — this exact call silently succeeded before write adopted
-// edit's fence — and the remedy is the same as edit's: re-read, then write.
-func TestWriteStaleAfterOutOfBandChange(t *testing.T) {
+// TestWriteAfterOutOfBandChange: a file that changed on disk after the
+// caller's read is still rewritten wholesale — no re-read required.
+func TestWriteAfterOutOfBandChange(t *testing.T) {
 	cs, _, dir := startTestServer(t)
-	path := filepath.Join(dir, "stale-write.txt")
+	path := filepath.Join(dir, "changed-write.txt")
 	writeDisk(t, path, "v1\n", 0o644)
 
 	readTool(t, cs, path, nil)
 
-	// §9 matrix row 8 shape, now for write too: the file changes after the
-	// read (different size, and an explicit mtime bump so coarse-grained
-	// clocks cannot mask it).
 	writeDisk(t, path, "external editor\n", 0o644)
 	if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 
-	wantErr(t, cs, "write", map[string]any{"file_path": path, "content": "mine\n"},
-		"file changed since last read", path)
-	if got := diskFile(t, path); got != "external editor\n" {
-		t.Errorf("disk changed on rejected write: %q", got)
-	}
-
-	// Re-read re-arms the gate: the same wholesale write now goes through.
-	readTool(t, cs, path, nil)
 	wantOK(t, cs, "write", map[string]any{"file_path": path, "content": "mine\n"})
 	if got := diskFile(t, path); got != "mine\n" {
-		t.Errorf("disk after re-read + write = %q, want %q", got, "mine\n")
+		t.Errorf("disk = %q, want %q", got, "mine\n")
 	}
 }
 
@@ -181,18 +166,18 @@ func TestWriteAtomicExistingFile(t *testing.T) {
 	}
 }
 
-// TestWriteAtomicNewFile: same injection on a new file — the O_EXCL claim
-// and the temp file are both cleaned up, restoring the pre-call state.
+// TestWriteAtomicNewFile: same injection on a new file — the temp file is
+// cleaned up and the target never appears, restoring the pre-call state.
 func TestWriteAtomicNewFile(t *testing.T) {
 	cs, s, dir := startTestServer(t)
-	path := filepath.Join(dir, "claimed.txt")
+	path := filepath.Join(dir, "new-atomic.txt")
 
 	s.rename = func(_ *os.Root, _, _ string) error { return errors.New("injected rename failure") }
 	wantErr(t, cs, "write", map[string]any{"file_path": path, "content": "x\n"},
 		"injected rename failure")
 
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Errorf("claimed file left behind after failed write (stat err = %v)", err)
+		t.Errorf("target left behind after failed write (stat err = %v)", err)
 	}
 	if residue := tempResidue(t, dir); len(residue) != 0 {
 		t.Errorf("temp residue after failed new-file write: %v", residue)
@@ -205,7 +190,6 @@ func TestWriteRecoverAfterInjection(t *testing.T) {
 	cs, s, dir := startTestServer(t)
 	path := filepath.Join(dir, "recover.txt")
 	writeDisk(t, path, "a\n", 0o644)
-	readTool(t, cs, path, nil)
 
 	s.rename = func(_ *os.Root, _, _ string) error { return errors.New("injected rename failure") }
 	wantErr(t, cs, "write", map[string]any{"file_path": path, "content": "b\n"},

@@ -22,8 +22,7 @@ import (
 // branch whose parent must already exist — so no separate recursion
 // policy lives here. Idempotency: an existing directory reports "exists";
 // only a concurrent creator racing us to Mkdir can surface EEXIST, and
-// the re-stat then decides exists vs ENotDir. No read marker is involved
-// (directories have no content freshness), but the §7 lock order still
+// the re-stat then decides exists vs ENotDir. The §7 lock order still
 // applies so a concurrent upload's compare/publish on the same resolved
 // path cannot interleave.
 func (s *Conn) Mkdir(ctx context.Context, _ *mcp.CallToolRequest, in MkdirInput) (*mcp.CallToolResult, MkdirOutput, error) {

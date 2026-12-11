@@ -176,36 +176,27 @@ func NewShared(allowedDirs []string, log *slog.Logger) (*Shared, error) {
 	return s, nil
 }
 
-// Conn is the read-marker and per-path-lock state (§7) layered over the
+// Conn is the per-path-lock state (§7) layered over the
 // process-wide Shared state. Scope is per transport (§0): stdio builds
 // exactly one — one process is one session anyway — and the stateless HTTP
 // transport builds ONE PER TOKEN for the lifetime of the HTTP handler
 // (token-as-session: the token in /{token}/mcp is the session identity),
 // registering it on every per-request *mcp.Server that route's
-// StreamableHTTP GetServer callback constructs. Marker semantics follow
-// that scope: the write gate EStaleRead is PER TOKEN — its never-read
-// variant means a file read under token A does not authorize a write under
-// token B (the cross-client isolation the stateless 2026-07-28 protocol,
-// SEP-2567, removed is restored along the one axis that protocol leaves
-// standing, the credential) — while the stale variant compares against the
-// file's CURRENT state, so ANY writer — another token or an out-of-band
-// disk change — stales every other token's marker for that path. Within
-// one token the markers persist across stateless requests (statelessness
-// carries no sessions, but the Conn does) and reset on process restart.
-// Cross-token same-file concurrency is safe without a shared lock: each
-// write is an atomic temp+rename, and the pre-write re-stat shared by
-// editFlow and Write turns the loser of a race into EStaleRead, never a
-// silent overwrite; same-path writes under ONE token stay serialized by
-// that token's per-path lock table.
+// StreamableHTTP GetServer callback constructs. No read state is tracked:
+// write/edit/multi_edit never require a prior read, under any token.
+// Cross-token same-file concurrency is safe: each write is an atomic
+// temp+rename, and editFlow's pre-write re-stat turns an edit that raced a
+// concurrent change into EFileChanged, never a lost update; same-path
+// operations are also serialized by the process-level path lock.
 //
-// Concurrent use by overlapping requests is safe: Session guards markers
-// and locks behind one mutex (verified with -race), and Register is pure
+// Concurrent use by overlapping requests is safe: Session guards its lock
+// table behind a mutex (verified with -race), and Register is pure
 // wiring (see below), so any number of per-request servers may share one
 // Conn simultaneously.
 type Conn struct {
 	// *Shared embeds the process-level Guard/Retry/Roots/Log.
 	*Shared
-	// Sess is this connection's read marker and per-path lock store (§7).
+	// Sess is this connection's per-path lock store (§7).
 	Sess *session.Session
 }
 
@@ -213,7 +204,7 @@ type Conn struct {
 // s's Guard, Root pool, and Retrier. stdio calls it once per process; the
 // stateless HTTP transport calls it once per token for the HTTP handler's
 // lifetime and registers the result on every per-request server of that
-// token's route (see Conn for the per-token marker scope that follows).
+// token's route.
 // Safe to call concurrently.
 func (s *Shared) NewConn() *Conn {
 	return &Conn{Shared: s, Sess: session.New()}
@@ -228,9 +219,8 @@ func (s *Shared) NewConn() *Conn {
 // servers — the stateless HTTP handler does exactly that, once per
 // per-request server — is safe, concurrently callable, and idempotent
 // (Server.AddTool replaces a same-name tool rather than duplicating it).
-// The marker/lock state the handlers close over lives in the Conn, shared
-// by every server the Conn is registered on; see the Conn doc for that
-// scope.
+// The lock state the handlers close over lives in the Conn, shared by
+// every server the Conn is registered on.
 func (s *Conn) Register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "read", Description: toolDescRead}, s.Read)
 	mcp.AddTool(srv, &mcp.Tool{Name: "write", Description: toolDescWrite}, s.Write)

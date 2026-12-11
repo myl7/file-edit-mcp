@@ -90,8 +90,7 @@ func TestMkdirRejections(t *testing.T) {
 }
 
 // TestMkdirThenWriteInside: the documented agent flow — mkdir one level,
-// then work inside it — proving no read marker is needed for mkdir (only
-// files carry markers, never directories).
+// then work inside it.
 func TestMkdirThenWriteInside(t *testing.T) {
 	cs, _, dir := startTestServer(t)
 	if _, isErr := mkdirTool(t, cs, filepath.Join(dir, "notes")); isErr {

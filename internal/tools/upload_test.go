@@ -417,26 +417,6 @@ func TestUploadStorageFailureReDownloads(t *testing.T) {
 	}
 }
 
-func TestUploadFreshnessForgetTextMarker(t *testing.T) {
-	cs, _, dir, rt := startUploadServer(t)
-	rt.responses["/a.png"] = rtResp(200, upPNG, nil)
-	target := filepath.Join(dir, "p.png")
-
-	// Read a text file at the path (marker set), then it disappears out of
-	// band and upload re-creates an image there: the stale text marker
-	// must be dropped, so the next edit demands a fresh read.
-	writeDisk(t, target, "old text\n", 0o644)
-	readTool(t, cs, target, nil)
-	_ = os.Remove(target)
-
-	if _, isErr := uploadCall(t, cs, []any{item("/a.png", target)}); isErr {
-		t.Fatal("upload after external delete failed")
-	}
-	wantErr(t, cs, "edit", map[string]any{
-		"file_path": target, "old_string": "x", "new_string": "y",
-	}, "has not been read")
-}
-
 func TestUploadConcurrencyCaps(t *testing.T) {
 	cs, conn, dir, rt := startUploadServer(t)
 	release := make(chan struct{})

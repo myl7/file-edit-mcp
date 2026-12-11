@@ -102,8 +102,8 @@ func TestLoadToken(t *testing.T) {
 	}
 }
 
-// TestLoadTokens covers the multi-token env parsing behind token-as-session
-// isolation: the comma list form (valid multi, whitespace trimming, order
+// TestLoadTokens covers the multi-token env parsing behind per-client token
+// routes: the comma list form (valid multi, whitespace trimming, order
 // preserved), the single-var fallback, the list-wins precedence when both
 // variables are set, and the rejections — empty entry, invalid entry,
 // duplicate — which must identify the offending entry by 1-based position
